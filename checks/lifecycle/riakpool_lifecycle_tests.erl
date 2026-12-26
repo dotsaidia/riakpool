@@ -191,13 +191,17 @@ simultaneous_deaths_test() ->
         lists:foreach(fun(Order) ->
             {A, Socket} = hold(),
             B = queue_hold(1),
+            Pool = whereis(riakpool),
             suspended(fun() ->
                 case Order of
                     socket_first -> kill(Socket), kill(A);
                     borrower_first -> kill(A), kill(Socket)
-                end
+                end,
+                %% Ensure even the supervisor has already removed the socket.
+                eventually(fun() -> riakpool:count() =:= 1 end)
             end),
             ?assertNotEqual(Socket, acquired(B)),
+            ?assertEqual(Pool, whereis(riakpool)),
             ?assertEqual(2, riakpool:count()),
             release(B)
         end, [socket_first, borrower_first, socket_first]),
@@ -237,6 +241,33 @@ standalone_shutdown_test() ->
             ok = gen_server:stop(Pool),
             ?assertEqual(0, riakpool:count()),
             release(A)
+        after
+            gen_server:stop(Sup)
+        end
+    end).
+
+standalone_crash_restart_test() ->
+    fixture(fun() ->
+        application:set_env(riakpool, riakpool_max_connections, 1),
+        {ok, Sup} = riakpool_connection_sup:start_link(),
+        try
+            {ok, Old} = riakpool:start_link(),
+            unlink(Old),
+            {A, Socket} = hold(),
+            kill(Old),
+            {ok, Pool} = riakpool:start_link(),
+            try
+                ?assertEqual(1, riakpool:count()),
+                ?assertNot(is_process_alive(Socket)),
+                {B, Next} = hold(),
+                release(A),
+                C = queue_hold(1),
+                release(B),
+                ?assertEqual(Next, acquired(C)),
+                release(C)
+            after
+                gen_server:stop(Pool)
+            end
         after
             gen_server:stop(Sup)
         end
