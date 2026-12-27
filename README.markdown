@@ -83,7 +83,13 @@ the normal supervision tree, `riakpool:stop/0` stops the permanent worker
 and triggers a joint restart. A standalone restart also retires any surviving
 children of the dedicated connection supervisor. A failed initial connection
 leaves the pool uninitialized. Call `start_pool/0` or `start_pool/2` again
-when the endpoint is available.
+when the endpoint is available. Use `start_pool/2` to specify the configured
+host and port. The zero-argument call uses the default endpoint.
+
+Connection creation and connectivity checks run in the pool process.
+A pending check can delay other checkouts, returns and borrower cleanup.
+When it completes, the pool checks that the waiting caller is still alive
+before handing off the socket.
 
 Concurrent callers can dispatch more work than there are physical sockets.
 Queued processes and their request data still consume memory. The connection

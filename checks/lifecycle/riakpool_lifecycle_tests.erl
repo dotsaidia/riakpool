@@ -52,6 +52,47 @@ cancel_before_handoff_test() ->
         release(C)
     end).
 
+cancel_during_health_check_test() ->
+    pool(2, fun() ->
+        {Active, Busy} = hold(),
+        {Returning, Idle} = hold(),
+        release(Returning),
+        eventually(fun() -> idle_sockets() =:= [Idle] end),
+        Pool = whereis(riakpool),
+        ok = sys:suspend(Idle),
+        Next = try
+            Cancelled = borrow(),
+            %% The pool already monitors the caller, but cannot grant a
+            %% lease until this socket answers its connectivity check.
+            pending_call(Idle, Pool, is_connected),
+            Waiting = borrow(),
+            pending_call(Pool, Waiting, check_out),
+            kill(Cancelled),
+            kill(Active),
+            Waiting
+        after
+            ok = sys:resume(Idle)
+        end,
+        ?assertEqual(Idle, acquired(Next)),
+        eventually(fun() -> not is_process_alive(Busy) end),
+        {Other, Fresh} = hold(),
+        ?assertNotEqual(Busy, Fresh),
+        ?assertNotEqual(Idle, Fresh),
+        release(Other),
+        release(Next),
+        eventually(fun() -> length(idle_sockets()) =:= 2 end),
+        assert_idle()
+    end).
+
+pending_call(Server, Caller, Request) ->
+    eventually(fun() ->
+        {messages, Messages} = process_info(Server, messages),
+        lists:any(fun
+            ({'$gen_call', {Pid, _}, Call}) -> Pid =:= Caller andalso Call =:= Request;
+            (_) -> false
+        end, Messages)
+    end).
+
 killed_borrower_with_active_request_test() ->
     pool(1, fun() ->
         Parent = self(),
