@@ -14,8 +14,8 @@
 %% 3. If all connections are busy and the maximum has been reached,
 %%    queue the requesting process until a connection is returned.
 %%
-%% 4. Connections are checked back into the pool after execute/1,
-%%    including when the supplied function raises, exits or throws.
+%% 4. Return a connection only after normal callback completion.
+%%    Retire it if the borrower dies or its callback raises, exits or throws.
 %%
 %% 5. Dead or disconnected connections are discarded rather than
 %%    returned to the available queue.
@@ -103,20 +103,14 @@
     %% Checked-out connections are deliberately NOT in this queue.
     available = queue:new() :: queue:queue(),
 
-    %% Total number of pool-created connections:
-    %%
-    %%     available + checked-out
-    %%
-    %% This value is periodically reconciled against the connection
-    %% supervisor so that dead connection processes do not permanently
-    %% corrupt the count.
-    total = 0 :: non_neg_integer(),
+    %% Both idle and checked-out sockets count against the limit.
+    connections = #{} :: #{pid() => reference()},
 
-    %% Hard per-application-node connection limit.
     max_connections = ?DEFAULT_MAX_CONNECTIONS :: pos_integer(),
 
-    %% Callers waiting because the connection limit has been reached.
-    waiters = queue:new() :: queue:queue()
+    %% The caller monitor becomes a unique lease on assignment.
+    waiters = queue:new() :: queue:queue({gen_server:from(), reference()}),
+    leases = #{} :: #{reference() => pid()}
 }).
 
 
@@ -155,8 +149,8 @@ count() ->
 %% -------------------------------------------------------------------
 
 %% @doc
-%% Checks out one connection, executes Fun(Pid), and always attempts to
-%% return the connection to the pool afterwards.
+%% Checks out one connection and executes Fun(Pid) in the caller.
+%% Complete all work on the socket before returning from Fun.
 %%
 %% If all connections are busy and the maximum pool size has been
 %% reached, this call waits until a connection becomes available.
@@ -183,19 +177,15 @@ execute(Fun)
         infinity
     ) of
 
-        {ok, Pid} ->
-            try
-                {ok, Fun(Pid)}
+        {ok, Pid, Lease} ->
+            try Fun(Pid) of
+                Value ->
+                    gen_server:cast(?MODULE, {check_in, Pid, Lease, release}),
+                    {ok, Value}
             catch
-
                 Class:Reason ->
+                    gen_server:cast(?MODULE, {check_in, Pid, Lease, retire}),
                     {error, {Class, Reason}}
-
-            after
-                gen_server:cast(
-                    ?MODULE,
-                    {check_in, Pid}
-                )
             end;
 
         {error, Reason} ->
@@ -289,6 +279,10 @@ init([]) ->
         trap_exit,
         true
     ),
+
+    %% The normal one_for_all restart has a fresh connection supervisor.
+    %% After a standalone kill, any surviving sockets have lost their leases.
+    stop_connections(),
 
     MaxConnections =
         configured_max_connections(),
@@ -391,19 +385,11 @@ handle_call(
     };
 
 
-%% Checkout from a running pool.
-handle_call(
-    check_out,
-    From,
-    State0 = #state{}
-) ->
-    State =
-        reconcile_total(State0),
-
-    checkout_connection(
-        From,
-        State
-    );
+%% Monitor before entering the FIFO, including during socket creation.
+handle_call(check_out, {Caller, _} = From, State = #state{waiters = Waiters}) ->
+    Lease = monitor(process, Caller),
+    Waiting = queue:in({From, Lease}, Waiters),
+    {noreply, serve(State#state{waiters = Waiting})};
 
 
 %% Unknown synchronous calls.
@@ -423,29 +409,16 @@ handle_call(
 %% handle_cast/2
 %% -------------------------------------------------------------------
 
-%% Ignore a delayed check-in if the pool has not been initialized.
-handle_cast(
-    {check_in, _Pid},
-    undefined
-) ->
-    {
-        noreply,
-        undefined
-    };
-
-
-%% Return a connection to the pool.
-handle_cast(
-    {check_in, Pid},
-    State0 = #state{}
-) ->
-    State =
-        reconcile_total(State0),
-
-    check_in_connection(
-        Pid,
-        State
-    );
+%% A stale or duplicate return must not release a later borrower's socket.
+handle_cast({check_in, Pid, Lease, Action}, State = #state{leases = Leases})
+        when map_get(Lease, Leases) =:= Pid ->
+    demonitor(Lease, [flush]),
+    Free = State#state{leases = maps:remove(Lease, Leases)},
+    Next = case Action =:= release andalso connection_usable(Pid) of
+        true -> return_connection(Pid, Free);
+        false -> retire(Pid, Free)
+    end,
+    {noreply, serve(Next)};
 
 
 handle_cast(
@@ -473,42 +446,59 @@ handle_cast(
 %% handle_info/2
 %% -------------------------------------------------------------------
 
-%% The current implementation does not link the pool gen_server directly
-%% to individual Riak PB connections. The connection supervisor owns
-%% those children.
-handle_info(
-    _Info,
-    State
-) ->
-    {
-        noreply,
-        State
-    }.
+%% The socket went away first. A late check-in or borrower DOWN can no
+%% longer affect the replacement. Do not wait for a blocked callback.
+handle_info({'DOWN', Ref, process, Pid, _},
+            State = #state{connections = Connections, available = Idle, leases = Leases})
+        when map_get(Pid, Connections) =:= Ref ->
+    Remaining = maps:filter(fun(Lease, Socket) ->
+        case Socket =:= Pid of
+            true -> demonitor(Lease, [flush]), false;
+            false -> true
+        end
+    end, Leases),
+    Next = State#state{
+        connections = maps:remove(Pid, Connections),
+        available = queue:delete(Pid, Idle),
+        leases = Remaining
+    },
+    {noreply, serve(Next)};
+
+%% The borrower went away first. A connected socket may still have an
+%% outstanding PB request. Retire it before assigning this slot again.
+handle_info({'DOWN', Lease, process, _, _}, State = #state{leases = Leases})
+        when is_map_key(Lease, Leases) ->
+    {Pid, Remaining} = maps:take(Lease, Leases),
+    {noreply, serve(retire(Pid, State#state{leases = Remaining}))};
+
+%% The caller died while waiting. Keep the other callers in arrival order.
+handle_info({'DOWN', Ref, process, _, _}, State = #state{waiters = Waiters}) ->
+    Waiting = queue:filter(fun({_, Lease}) -> Lease =/= Ref end, Waiters),
+    {noreply, State#state{waiters = Waiting}};
+
+handle_info(_Info, State) ->
+    {noreply, State}.
 
 
 %% -------------------------------------------------------------------
 %% terminate/2
 %% -------------------------------------------------------------------
 
-terminate(
-    _Reason,
-    undefined
-) ->
+terminate(_Reason, undefined) ->
     ok;
+terminate(_Reason, #state{}) ->
+    stop_connections().
 
-
-terminate(
-    _Reason,
-    #state{
-        available = Available
-    }
-) ->
-    lists:foreach(
-        fun maybe_stop_connection/1,
-        queue:to_list(Available)
-    ),
-
-    ok.
+%% Only this registered pool owns children of its dedicated supervisor.
+-spec stop_connections() -> ok.
+stop_connections() ->
+    case whereis(riakpool_connection_sup) of
+        undefined -> ok;
+        Sup ->
+            lists:foreach(fun({_, Pid, _, _}) ->
+                ok = supervisor:terminate_child(Sup, Pid)
+            end, supervisor:which_children(Sup))
+    end.
 
 
 %% -------------------------------------------------------------------
@@ -567,536 +557,111 @@ configured_max_connections() ->
 ) ->
     #state{} |
     undefined.
-new_state(
-    Host,
-    Port,
-    MaxConnections
-) ->
-    case new_connection(
-        Host,
-        Port
-    ) of
-
-        {ok, Pid} ->
-            #state{
-                host = Host,
-                port = Port,
-                available =
-                    queue:in(
-                        Pid,
-                        queue:new()
-                    ),
-                total = 1,
-                max_connections =
-                    MaxConnections,
-                waiters =
-                    queue:new()
-            };
-
-        error ->
-            undefined
+new_state(Host, Port, MaxConnections) ->
+    State = #state{host = Host, port = Port, max_connections = MaxConnections},
+    case open(State) of
+        {ok, Pid, Next} -> enqueue(Pid, Next);
+        error -> undefined
     end.
 
 
 %% ===================================================================
-%% Checkout
+%% Checkout and return
 %% ===================================================================
 
-%% -------------------------------------------------------------------
-%% checkout_connection/2
-%% -------------------------------------------------------------------
-
--spec checkout_connection(
-    gen_server:from(),
-    #state{}
-) ->
-    {
-        reply,
-        {ok, pid()} |
-        {error, term()},
-        #state{}
-    } |
-    {
-        noreply,
-        #state{}
-    }.
-checkout_connection(
-    From,
-    State0 = #state{
-        available = Available
-    }
-) ->
-    case take_available_connection(
-        Available
-    ) of
-
-        %% Reuse an existing healthy idle connection.
-        {
-            ok,
-            Pid,
-            NewAvailable,
-            Discarded
-        } ->
-            NewTotal =
-                safe_subtract(
-                    State0#state.total,
-                    Discarded
-                ),
-
-            State =
-                State0#state{
-                    available =
-                        NewAvailable,
-                    total =
-                        NewTotal
-                },
-
-            {
-                reply,
-                {ok, Pid},
-                State
-            };
-
-
-        %% No usable idle connection exists.
-        {
-            empty,
-            NewAvailable,
-            Discarded
-        } ->
-            Total1 =
-                safe_subtract(
-                    State0#state.total,
-                    Discarded
-                ),
-
-            State1 =
-                State0#state{
-                    available =
-                        NewAvailable,
-                    total =
-                        Total1
-                },
-
-            checkout_without_available(
-                From,
-                State1
-            )
-    end.
-
-
-%% -------------------------------------------------------------------
-%% checkout_without_available/2
-%% -------------------------------------------------------------------
-
--spec checkout_without_available(
-    gen_server:from(),
-    #state{}
-) ->
-    {
-        reply,
-        {ok, pid()} |
-        {error, term()},
-        #state{}
-    } |
-    {
-        noreply,
-        #state{}
-    }.
-checkout_without_available(
-    _From,
-    State = #state{
-        host = Host,
-        port = Port,
-        total = Total,
-        max_connections = Max
-    }
-)
-        when Total < Max ->
-
-    case new_connection(
-        Host,
-        Port
-    ) of
-
-        {ok, Pid} ->
-            {
-                reply,
-                {ok, Pid},
-                State#state{
-                    total =
-                        Total + 1
-                }
-            };
-
-        error ->
-            {
-                reply,
-                {error, connection_error},
-                State
-            }
-    end;
-
-
-%% Pool capacity reached.
-%%
-%% The caller remains blocked inside gen_server:call/3 until a checked-out
-%% connection is returned.
-checkout_without_available(
-    From,
-    State = #state{
-        waiters = Waiters
-    }
-) ->
-    NewWaiters =
-        queue:in(
-            From,
-            Waiters
-        ),
-
-    {
-        noreply,
-        State#state{
-            waiters =
-                NewWaiters
-        }
-    }.
-
-
-%% ===================================================================
-%% Check-in
-%% ===================================================================
-
-%% -------------------------------------------------------------------
-%% check_in_connection/2
-%% -------------------------------------------------------------------
-
--spec check_in_connection(
-    pid(),
-    #state{}
-) ->
-    {
-        noreply,
-        #state{}
-    }.
-check_in_connection(
-    Pid,
-    State
-) ->
-    case connection_usable(Pid) of
-
+%% The same FIFO serves immediate checkout, check-in and socket failure.
+%% Never leave a waiter asleep after a failed replacement with a free slot
+%% and no future event to wake it.
+-spec serve(#state{}) -> #state{}.
+serve(State = #state{waiters = Waiters, available = Idle,
+                     connections = Connections, max_connections = Max}) ->
+    Full = queue:is_empty(Idle) andalso map_size(Connections) >= Max,
+    case Full orelse queue:is_empty(Waiters) of
         true ->
-            hand_connection_to_waiter_or_pool(
-                Pid,
-                State
-            );
-
+            State;
         false ->
-            maybe_stop_connection(Pid),
-
-            State1 =
-                State#state{
-                    total =
-                        safe_subtract(
-                            State#state.total,
-                            1
-                        )
-                },
-
-            serve_waiter_if_possible(
-                State1
-            )
+            {{value, {From, Lease}}, Rest} = queue:out(Waiters),
+            serve(checkout(From, Lease, State#state{waiters = Rest}))
     end.
 
+-spec checkout(gen_server:from(), reference(), #state{}) -> #state{}.
+checkout({Caller, _} = From, Lease, State) ->
+    case is_process_alive(Caller) of
+        false ->
+            demonitor(Lease, [flush]),
+            State;
+        true ->
+            case take_connection(State) of
+                {ok, Pid, Next} ->
+                    handoff(From, Lease, Pid, Next);
+                {error, Next} ->
+                    demonitor(Lease, [flush]),
+                    gen_server:reply(From, {error, connection_error}),
+                    Next
+            end
+    end.
 
-%% -------------------------------------------------------------------
-%% hand_connection_to_waiter_or_pool/2
-%% -------------------------------------------------------------------
+-spec handoff(gen_server:from(), reference(), pid(), #state{}) -> #state{}.
+handoff({Caller, _} = From, Lease, Pid, State = #state{leases = Leases}) ->
+    %% Creation or the health check may have blocked. A death after this
+    %% check is handled by the same monitor, now attached to the lease.
+    case is_process_alive(Caller) of
+        true ->
+            gen_server:reply(From, {ok, Pid, Lease}),
+            State#state{leases = Leases#{Lease => Pid}};
+        false ->
+            demonitor(Lease, [flush]),
+            enqueue(Pid, State)
+    end.
 
--spec hand_connection_to_waiter_or_pool(
-    pid(),
-    #state{}
-) ->
-    {
-        noreply,
-        #state{}
-    }.
-hand_connection_to_waiter_or_pool(
-    Pid,
-    State = #state{
-        waiters = Waiters,
-        available = Available
-    }
-) ->
+%% Transfer a just-validated socket directly to the oldest caller.
+-spec return_connection(pid(), #state{}) -> #state{}.
+return_connection(Pid, State = #state{waiters = Waiters}) ->
     case queue:out(Waiters) of
-
-        %% Somebody is already waiting.
-        %%
-        %% Transfer the connection directly rather than putting it into
-        %% the available queue and immediately taking it out again.
-        {
-            {value, From},
-            NewWaiters
-        } ->
-            gen_server:reply(
-                From,
-                {ok, Pid}
-            ),
-
-            {
-                noreply,
-                State#state{
-                    waiters =
-                        NewWaiters
-                }
-            };
-
-
-        %% Nobody is waiting.
-        %%
-        %% Return the connection to the idle pool.
-        {
-            empty,
-            _Queue
-        } ->
-            {
-                noreply,
-                State#state{
-                    available =
-                        queue:in(
-                            Pid,
-                            Available
-                        )
-                }
-            }
+        {empty, _} -> enqueue(Pid, State);
+        {{value, {From, Lease}}, Rest} ->
+            handoff(From, Lease, Pid, State#state{waiters = Rest})
     end.
 
+-spec enqueue(pid(), #state{}) -> #state{}.
+enqueue(Pid, State = #state{available = Idle}) ->
+    State#state{available = queue:in(Pid, Idle)}.
 
-%% -------------------------------------------------------------------
-%% serve_waiter_if_possible/1
-%% -------------------------------------------------------------------
-
-%% A returned connection may have been dead/disconnected.
-%%
-%% If a caller is waiting and dropping the dead connection brought the
-%% pool below its maximum, try to create a replacement immediately.
--spec serve_waiter_if_possible(
-    #state{}
-) ->
-    {
-        noreply,
-        #state{}
-    }.
-serve_waiter_if_possible(
-    State = #state{
-        waiters = Waiters
-    }
-) ->
-    case queue:out(Waiters) of
-
-        {
-            empty,
-            _Queue
-        } ->
-            {
-                noreply,
-                State
-            };
-
-
-        {
-            {value, From},
-            NewWaiters
-        } ->
-            maybe_create_connection_for_waiter(
-                From,
-                NewWaiters,
-                State
-            )
-    end.
-
-
-%% -------------------------------------------------------------------
-%% maybe_create_connection_for_waiter/3
-%% -------------------------------------------------------------------
-
--spec maybe_create_connection_for_waiter(
-    gen_server:from(),
-    queue:queue(),
-    #state{}
-) ->
-    {
-        noreply,
-        #state{}
-    }.
-maybe_create_connection_for_waiter(
-    From,
-    NewWaiters,
-    State = #state{
-        host = Host,
-        port = Port,
-        total = Total,
-        max_connections = Max
-    }
-)
-        when Total < Max ->
-
-    case new_connection(
-        Host,
-        Port
-    ) of
-
-        {ok, Pid} ->
-            gen_server:reply(
-                From,
-                {ok, Pid}
-            ),
-
-            {
-                noreply,
-                State#state{
-                    total =
-                        Total + 1,
-                    waiters =
-                        NewWaiters
-                }
-            };
-
-        error ->
-            %% Preserve FIFO order if a replacement cannot currently
-            %% be created.
-            RestoredWaiters =
-                queue:in_r(
-                    From,
-                    NewWaiters
-                ),
-
-            {
-                noreply,
-                State#state{
-                    waiters =
-                        RestoredWaiters
-                }
-            }
-    end;
-
-
-maybe_create_connection_for_waiter(
-    From,
-    NewWaiters,
-    State
-) ->
-    %% Capacity is still exhausted.
-    %%
-    %% Put the waiter back at the front of the queue.
-    RestoredWaiters =
-        queue:in_r(
-            From,
-            NewWaiters
-        ),
-
-    {
-        noreply,
-        State#state{
-            waiters =
-                RestoredWaiters
-        }
-    }.
-
-
-%% ===================================================================
-%% Available connection management
-%% ===================================================================
-
-%% -------------------------------------------------------------------
-%% take_available_connection/1
-%% -------------------------------------------------------------------
-
-%% @doc
-%% Searches the idle connection queue for a healthy connection.
-%%
-%% Dead or disconnected connections are discarded.
-%%
-%% Discarded contains the number of unusable connections removed so
-%% that total accounting can be corrected.
--spec take_available_connection(
-    queue:queue()
-) ->
-    {
-        ok,
-        pid(),
-        queue:queue(),
-        non_neg_integer()
-    } |
-    {
-        empty,
-        queue:queue(),
-        non_neg_integer()
-    }.
-take_available_connection(Available) ->
-    take_available_connection(
-        Available,
-        0
-    ).
-
-
--spec take_available_connection(
-    queue:queue(),
-    non_neg_integer()
-) ->
-    {
-        ok,
-        pid(),
-        queue:queue(),
-        non_neg_integer()
-    } |
-    {
-        empty,
-        queue:queue(),
-        non_neg_integer()
-    }.
-take_available_connection(
-    Available,
-    Discarded
-) ->
-    case queue:out(Available) of
-
-        {
-            {value, Pid},
-            Rest
-        } ->
+-spec take_connection(#state{}) -> {ok, pid(), #state{}} | {error, #state{}}.
+take_connection(State = #state{available = Idle}) ->
+    case queue:out(Idle) of
+        {{value, Pid}, Rest} ->
+            Next = State#state{available = Rest},
             case connection_usable(Pid) of
-
-                true ->
-                    {
-                        ok,
-                        Pid,
-                        Rest,
-                        Discarded
-                    };
-
-                false ->
-                    maybe_stop_connection(
-                        Pid
-                    ),
-
-                    take_available_connection(
-                        Rest,
-                        Discarded + 1
-                    )
+                true -> {ok, Pid, Next};
+                false -> take_connection(retire(Pid, Next))
             end;
-
-
-        {
-            empty,
-            _Queue
-        } ->
-            {
-                empty,
-                Available,
-                Discarded
-            }
+        {empty, _} ->
+            case open(State) of
+                error -> {error, State};
+                Result -> Result
+            end
     end.
+
+-spec open(#state{}) -> {ok, pid(), #state{}} | error.
+open(State = #state{host = Host, port = Port, connections = Connections}) ->
+    case new_connection(Host, Port) of
+        {ok, Pid} ->
+            Tracked = Connections#{Pid => monitor(process, Pid)},
+            {ok, Pid, State#state{connections = Tracked}};
+        error ->
+            error
+    end.
+
+%% Only called once the socket has been removed from its queue or lease.
+%% Temporary children use brutal_kill. Wait for termination before freeing
+%% capacity and flush any concurrent socket DOWN to account for it once.
+-spec retire(pid(), #state{}) -> #state{}.
+retire(Pid, State = #state{connections = Connections}) ->
+    ok = supervisor:terminate_child(riakpool_connection_sup, Pid),
+    {Ref, Remaining} = maps:take(Pid, Connections),
+    demonitor(Ref, [flush]),
+    State#state{connections = Remaining}.
 
 
 %% ===================================================================
@@ -1173,80 +738,3 @@ connection_usable(Pid)
                     false
             end
     end.
-
-
-%% -------------------------------------------------------------------
-%% maybe_stop_connection/1
-%% -------------------------------------------------------------------
-
--spec maybe_stop_connection(pid()) ->
-    ok.
-maybe_stop_connection(Pid)
-        when is_pid(Pid) ->
-
-    case is_process_alive(Pid) of
-
-        true ->
-            try
-                riakc_pb_socket:stop(
-                    Pid
-                )
-            catch
-                _:_ ->
-                    ok
-            end;
-
-        false ->
-            ok
-    end.
-
-
-%% ===================================================================
-%% Accounting
-%% ===================================================================
-
-%% -------------------------------------------------------------------
-%% reconcile_total/1
-%% -------------------------------------------------------------------
-
-%% @doc
-%% Reconciles our total with the connection supervisor.
-%%
-%% This protects the pool against stale accounting if a PB connection
-%% process died outside the normal check-in path.
--spec reconcile_total(#state{}) ->
-    #state{}.
-reconcile_total(
-    State = #state{}
-) ->
-    ActualTotal =
-        count(),
-
-    State#state{
-        total =
-            ActualTotal
-    }.
-
-
-%% -------------------------------------------------------------------
-%% safe_subtract/2
-%% -------------------------------------------------------------------
-
--spec safe_subtract(
-    non_neg_integer(),
-    non_neg_integer()
-) ->
-    non_neg_integer().
-safe_subtract(
-    Value,
-    Amount
-)
-        when Value >= Amount ->
-    Value - Amount;
-
-
-safe_subtract(
-    _Value,
-    _Amount
-) ->
-    0.
